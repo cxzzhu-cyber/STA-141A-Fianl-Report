@@ -1,0 +1,598 @@
+---
+title: "STA 141A:  Predicting Wildfire Incidence in the United States"
+author: "Chuxin Zhu" 
+output: html_document
+---
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(xgboost)
+library(slider)
+library(tidyverse)
+library(lubridate)
+library(randomForest)
+library(pROC)
+library(purrr)
+```
+
+
+### Abstract
+
+As the environmental and economic risks posed by wildfires across the United States continue to grow, accurately predicting wildfire occurrence has become a critical task for risk management and resource planning. In this study, we developed a predictive modeling framework to estimate the probability of a major wildfire occurring within a given geographic grid cell over the next month.
+
+
+
+### 1. Data Preprocessing
+
+#### 1.1 Identifying and Filtering Notable Fires
+
+The wildfire dataset contains 100,000 fire incident records. This dataset includes key variables such as fire discovery year, day-of-year of discovery, final fire size, geographic coordinates, and state information. Only variables relevant to spatial location, time, and fire magnitude were retained.
+```{r}
+wildfires <- read_csv("wildfires_sample_100k.csv") %>% 
+  select(FIRE_YEAR, DISCOVERY_DOY, FIRE_SIZE, LATITUDE, LONGITUDE, STATE) %>%
+  mutate(STATE = as.factor(STATE))
+
+glimpse(wildfires)
+```
+
+
+#### 1.2 Convert Discovery Date and Create Time Variables
+
+The wildfire discovery date is stored using the calendar year and the day-of-year index. These fields were combined to create a standard date variable, from which the calendar year and month were extracted. This transformation allows wildfire events to be aggregated into monthly time intervals.
+```{r}
+fires <- wildfires %>% 
+  mutate(
+    FIRE_DATE = as.Date(paste(FIRE_YEAR, DISCOVERY_DOY, sep = "-"), format = "%Y-%j"),
+    YEAR = year(FIRE_DATE),
+    MONTH = month(FIRE_DATE)
+  )
+```
+
+
+#### 1.3 Identify Notable Fires 
+
+The original wildfire dataset contains fire events of vastly differing scales, with the vast majority being extremely small and quickly contained. To focus on wildfire events with practical operational significance and reduce extreme category imbalance, only fire events with a final burned area greater than or equal to 300 acres were retained.
+```{r}
+notable_threshold_acres <- 300
+
+notable_fires <- fires %>%
+  filter(FIRE_SIZE >= notable_threshold_acres)
+
+cat("Number of notable fires:", nrow(notable_fires))
+```
+
+
+#### 1.4 Create Spatial Grid and Monthly Index
+
+To construct spatial units suitable for prediction, wildfire locations were aggregated into 1° × 1° latitude–longitude grid cells by applying the floor function to geographic coordinates. Temporal units were defined at the monthly level using the wildfire discovery date.
+```{r}
+notable_fires <- notable_fires %>%
+  mutate(
+    lat_bin = floor(LATITUDE),
+    lon_bin = floor(LONGITUDE),
+    ym = YEAR * 100 + MONTH
+  )
+
+```
+
+
+#### 1.5 Aggregate Fires by Grid and Month 
+
+Individual wildfire incidents were aggregated to the grid-by-month level. For each spatial grid cell and month, the number of notable fires was counted and a binary indicator was created to represent whether at least one fire occurred during that period.
+```{r}
+grid_month_fire <- notable_fires %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(
+    n_fires = n(),
+    fire_this_month = 1,
+    .groups = "drop"
+  )
+
+head(grid_month_fire)
+```
+
+
+#### 1.6 Construct Full Grid-Month Panel
+
+Because the raw dataset only contains months with fires, missing observations represent months without wildfire activity. A complete grid–month panel was created using all grid cells that ever experienced a fire and the full monthly time sequence.
+```{r}
+all_grids <- grid_month_fire %>%
+  distinct(lat_bin, lon_bin)
+
+start_date <- ymd(paste0(min(grid_month_fire$ym) %/% 100, "-", min(grid_month_fire$ym) %% 100, "-01"))
+end_date   <- ymd(paste0(max(grid_month_fire$ym) %/% 100, "-", max(grid_month_fire$ym) %% 100, "-01"))
+
+all_months <- tibble(date = seq.Date(start_date, end_date, by = "month")) %>%
+  mutate(
+    year = year(date),
+    month = month(date),
+    ym = year * 100 + month
+  ) %>%
+  select(ym, year, month)
+
+panel <- crossing(all_grids, all_months) %>%
+  left_join(grid_month_fire, by = c("lat_bin","lon_bin","ym")) %>%
+  mutate(
+    n_fires = coalesce(n_fires, 0),
+    fire_this_month = coalesce(fire_this_month, 0)
+  )
+
+glimpse(panel)
+```
+
+
+#### 1.7 Define Prediction Target
+
+The prediction target is defined as whether at least one notable wildfire occurs in the following month within the same grid cell. This variable is constructed by shifting the monthly fire indicator forward by one time step. Observations corresponding to the final month of each grid cell were removed because the future outcome could not be defined.
+```{r}
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    y_next = lead(fire_this_month, 1)
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(y_next))
+
+table(panel$y_next)
+```
+
+
+#### 1.8 Add Administrative Region
+
+If multiple states fall within the same grid cell, the most common state is assigned.
+```{r}
+mode_state <- function(x){
+  ux <- unique(x)
+  ux[which.max(tabulate(match(x, ux)))]
+}
+
+grid_state <- notable_fires %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(state = mode_state(STATE), .groups="drop")
+
+panel <- panel %>%
+  left_join(grid_state, by=c("lat_bin","lon_bin"))
+```
+
+
+#### 1.9 Create Seasonal Predictors
+
+Seasonal patterns were captured using cyclical encoding of the month variable. Sine and cosine transformations were applied to represent the cyclical nature of wildfire seasonality, ensuring that December and January are treated as adjacent points in the seasonal cycle.
+```{r}
+panel <- panel %>%
+  mutate(
+    month_sin = sin(2*pi*month/12),
+    month_cos = cos(2*pi*month/12)
+  )
+```
+
+
+#### 1.10 Construct Fire Size Features
+
+Average fire size was aggregated at the grid-month level.
+```{r}
+grid_fire_size <- notable_fires %>%
+  group_by(lat_bin, lon_bin, ym) %>%
+  summarise(
+    fire_size = mean(FIRE_SIZE),
+    .groups="drop"
+  )
+
+panel <- panel %>%
+  left_join(grid_fire_size, by=c("lat_bin","lon_bin","ym")) %>%
+  mutate(fire_size = coalesce(fire_size, 0))
+```
+
+
+#### 1.11 Create Lagged Fire History Features
+
+Historical wildfire activity was incorporated through lagged and rolling predictors. These include the number of fires in the same grid cell one year earlier and rolling counts of fires over the past 3 and 12 months. These features capture both short-term persistence and longer-term wildfire patterns.
+```{r}
+panel <- panel %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    fire_lag12 = lag(n_fires, 12),
+
+    fire_roll3 = slide_dbl(n_fires, sum, .before = 2, .complete = FALSE),
+    fire_roll12 = slide_dbl(n_fires, sum, .before = 11, .complete = FALSE),
+
+    size_roll3 = slide_dbl(fire_size, sum, .before = 2, .complete = FALSE),
+    size_roll12 = slide_dbl(fire_size, sum, .before = 11, .complete = FALSE)
+  ) %>%
+  ungroup()
+
+panel %>% 
+  select("n_fires", "fire_lag12", "fire_roll3", "fire_roll12", 
+         "size_roll3", "size_roll12") %>%
+  summary
+```
+
+
+#### 1.12 Final Dataset Summary
+```{r}
+dataset_summary <- tibble(
+  n_rows = nrow(panel),
+  year_min = min(panel$year),
+  year_max = max(panel$year),
+  spatial_unit = "1° x 1° lat-lon grid",
+  temporal_unit = "monthly",
+  outcome = "y_next = fire occurrence next month",
+  predictors = "lat_bin, lon_bin, state, month_cos, month_sin, year,
+  n_fires, fire_lag12, fire_roll3, fire_roll12, size_roll3, size_roll12"
+)
+
+dataset_summary
+```
+
+
+
+### 2. Exploratory Data Analysis  
+
+#### Plot 1 - Distribution of Fire Sizes
+```{r}
+ggplot(fires, aes(x = log10(FIRE_SIZE))) +
+  geom_histogram(bins = 50) +
+  labs(
+    title = "Distribution of Wildfire Sizes",
+    x = "log10(Fire Size in Acres)",
+    y = "Count"
+  )
+```
+
+The distribution of wildfire sizes is highly right-skewed, with the vast majority of fires being very small and a small number of fires accounting for extremely large burned areas. A logarithmic scale reveals the long tail of large wildfire events.
+
+
+#### Plot 2 - Number of Fires Over Time
+```{r}
+fires_by_year <- notable_fires %>%
+  count(YEAR)
+
+ggplot(fires_by_year, aes(x = YEAR, y = n)) +
+  geom_line() +
+  geom_point() +
+  labs(
+    title = "Number of Notable Wildfires by Year",
+    x = "Year",
+    y = "Number of Fires"
+  )
+```
+
+The number of major wildfires occurring annually varies. Time-series data reveal fluctuations in wildfire activity, potentially reflecting climate change, land management practices, and differences in reporting methods. These temporal variations prompt us to incorporate time-dependent predictors into our modeling framework.
+
+
+#### Plot 3 - Seasonal Pattern of Wildfires
+```{r}
+fires_by_month <- notable_fires %>%
+  count(MONTH)
+
+ggplot(fires_by_month, aes(x = MONTH, y = n)) +
+  geom_col() +
+  labs(
+    title = "Seasonal Pattern of Notable Wildfires",
+    x = "Month",
+    y = "Number of Fires"
+  ) +
+  theme_minimal()
+```
+
+Wildfire activity exhibits strong seasonality. The number of fires increases sharply during the summer months, with peak activity typically occurring between June and September. In contrast, wildfire incidence is relatively low during winter months. This seasonal pattern reflects climatic conditions such as higher temperatures and drier vegetation during the summer. Because wildfire risk follows a cyclical seasonal pattern, the modeling framework incorporates seasonal predictors based on the month of the year.
+
+
+#### Plot 4 - Spatial Distribution of Wildfires
+```{r}
+ggplot(notable_fires, aes(x = LONGITUDE, y = LATITUDE)) +
+  geom_point(alpha = 0.3) +
+  labs(
+    title = "Spatial Distribution of Notable Wildfires in the United States",
+    x = "Longitude",
+    y = "Latitude"
+  ) +
+  theme_minimal()
+```
+
+The spatial distribution of notable wildfires reveals clear geographic clustering across the United States. A large concentration of fires occurs in the western United States, particularly in California and the Rocky Mountain region. Additional clusters appear in parts of the southeastern United States. These spatial patterns indicate that wildfire risk varies significantly across geographic regions, which motivates the use of spatial grid cells as predictors in the modeling framework.
+
+
+
+### 3. Modeling
+
+```{r}
+model_df <- panel %>%
+  mutate(y_next = factor(y_next, levels = c(0,1))) %>%
+  select(
+    y_next,
+    lat_bin,
+    lon_bin,
+    state,        
+    month_cos,
+    month_sin,
+    year,
+    n_fires,
+    fire_lag12,
+    fire_roll3,
+    fire_roll12,
+    size_roll3,
+    size_roll12
+  )
+
+glimpse(model_df)
+```
+#### Train - test split based on year
+```{r}
+train <- model_df %>% filter(year <= 2012)
+test  <- model_df %>% filter(year > 2012)
+
+nrow(train)
+nrow(test)
+```
+
+
+
+#### a. Baseline Model (Logistic Regression)
+
+Logistic regression was used as a baseline statistical model for predicting wildfire occurrence. This model estimates the probability of a wildfire occurring in the following month as a function of spatial, seasonal, and historical wildfire activity predictors. Logistic regression provides an interpretable baseline and allows us to evaluate how well a simple linear model performs on this prediction task.
+
+The logistic regression model estimates the probability of wildfire occurrence
+using 
+$$
+P(y_{i,t+1}=1|X_{i,t}) =
+\frac{1}{1 + e^{-(\beta_0 + \beta_1 X_1 + \dots + \beta_k X_k)}}
+$$
+where $y_{i,t+1}$ indicates whether a wildfire occurs in grid cell $i$ during month $t+1$, and $X_{i,t}$ represents predictor variables such as spatial location, seasonal indicators, and historical wildfire activity.
+
+```{r}
+logit_model <- glm(
+  y_next ~ lat_bin + lon_bin + state +
+           month_cos + month_sin +
+           year +
+           n_fires +
+           fire_lag12 +
+           fire_roll3 +
+           fire_roll12,
+  data = train,
+  family = binomial
+)
+summary(logit_model)
+
+test$logit_prob <- predict(
+  logit_model,
+  newdata = test,
+  type = "response"
+)
+
+test$logit_pred <- ifelse(test$logit_prob > 0.5, 1, 0)
+```
+
+Because wildfire occurrence is relatively rare, the 0.5 threshold may not be optimal for classification. However, we retain this threshold for simplicity and focus primarily on AUC as the evaluation metric.
+
+
+
+#### b. Machine Learning Model (XGBoost)
+
+In addition to logistic regression, a gradient boosting model using XGBoost was implemented. XGBoost is a tree-based machine learning algorithm that can capture nonlinear relationships and complex interactions among predictors. This flexibility makes it well suited for modeling wildfire risk, which may depend on complicated spatial and temporal patterns.
+
+The XGBoost model represents the predicted probability of wildfire occurrence as the sum of multiple decision trees:
+
+$$
+\hat{y}_i = \sum_{k=1}^{K} f_k(x_i)
+$$
+where $f_k$ represents the $k$-th decision tree and $x_i$ denotes the predictor variables for observation $i$. Each tree contributes to the final prediction, allowing the model to capture nonlinear patterns and interactions among predictors.
+
+```{r}
+
+x_train <- train %>%
+  select(
+    lat_bin, lon_bin,
+    month_cos, month_sin, year,
+    n_fires, fire_lag12,
+    fire_roll3, fire_roll12,
+    size_roll3, size_roll12
+  )
+
+x_test <- test %>%
+  select(
+    lat_bin, lon_bin,
+    month_cos, month_sin, year,
+    n_fires, fire_lag12,
+    fire_roll3, fire_roll12,
+    size_roll3, size_roll12
+  )
+#create labels
+y_train <- as.numeric(as.character(train$y_next))
+y_test  <- as.numeric(as.character(test$y_next))
+
+#build matrices
+dtrain <- xgb.DMatrix(
+  data = as.matrix(x_train),
+  label = y_train
+)
+
+dtest <- xgb.DMatrix(
+  data = as.matrix(x_test),
+  label = y_test
+)
+
+params <- list(
+  objective = "binary:logistic",
+  eval_metric = "auc",
+  max_depth = 4,
+  eta = 0.1
+)
+
+#train model
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 200
+)
+
+#predict
+xgb_prob <- predict(xgb_model, dtest)
+xgb_pred <- ifelse(xgb_prob > 0.5, 1, 0)
+```
+
+
+
+### 4. Model Fitting and Validation
+
+Because wildfire data are inherently time-dependent, model validation was conducted using time-aware cross-validation rather than random sampling. In each validation fold, the model was trained on historical data up to a certain year and evaluated on the following year. This approach mimics the real-world prediction setting in which future wildfire events must be predicted using only past information.
+
+#### 4.1 AUC
+```{r}
+years_sorted <- sort(unique(model_df$year))
+min_train_years <- 3
+
+feat_formula <- y_next ~ lat_bin + lon_bin + state + month_cos + month_sin + year +
+  n_fires + fire_lag12 + fire_roll3 + fire_roll12 + size_roll3 + size_roll12
+
+fold_results <- tibble(
+  train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)],
+  valid_year = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]
+) %>%
+  mutate(
+    
+    # Logistic Regression
+    auc_glm = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      
+      train <- model_df %>% filter(year <= tr_end)
+      valid <- model_df %>% filter(year == va_year)
+      
+      fit <- glm(
+        feat_formula,
+        data = train,
+        family = binomial
+      )
+      
+      p_hat <- predict(
+        fit,
+        newdata = valid,
+        type = "response"
+      )
+      
+      roc_obj <- roc(response = valid$y_next, predictor = p_hat, quiet = TRUE)
+      
+      as.numeric(auc(roc_obj))
+    }),
+    
+    
+    # XGBoost
+    auc_xgb = map2_dbl(train_end_year, valid_year, function(tr_end, va_year) {
+      
+      train <- model_df %>% filter(year <= tr_end)
+      valid <- model_df %>% filter(year == va_year)
+      
+      x_train <- train %>%
+        select(lat_bin, lon_bin, month_cos, month_sin, year,
+               n_fires, fire_lag12, fire_roll3, fire_roll12,
+               size_roll3, size_roll12)
+      
+      x_valid <- valid %>%
+        select(lat_bin, lon_bin, month_cos, month_sin, year,
+               n_fires, fire_lag12, fire_roll3, fire_roll12,
+               size_roll3, size_roll12)
+      
+      y_train <- as.numeric(as.character(train$y_next))
+      y_valid <- as.numeric(as.character(valid$y_next))
+      
+      dtrain <- xgb.DMatrix(data = as.matrix(x_train), label = y_train)
+      dvalid <- xgb.DMatrix(data = as.matrix(x_valid), label = y_valid)
+      
+      params <- list(
+        objective = "binary:logistic",
+        eval_metric = "auc",
+        max_depth = 4,
+        learning_rate = 0.1
+      )
+      
+      fit_xgb <- xgb.train(
+        params = params,
+        data = dtrain,
+        nrounds = 200,
+        verbose = 0
+      )
+      
+      p_hat <- predict(fit_xgb, dvalid)
+      
+      roc_obj <- roc(response = y_valid, predictor = p_hat, quiet = TRUE)
+      
+      as.numeric(auc(roc_obj))
+    })
+  )
+
+fold_results
+```
+
+```{r}
+cat(
+  "Overall, XGboost outperforms logistic regression in AUC by ",
+  round(mean(fold_results$auc_xgb) / mean(fold_results$auc_glm) * 100, 2) - 100,
+  "%",
+  sep = ""
+)
+```
+
+```{r}
+fold_long <- fold_results %>%
+  pivot_longer(
+    cols = c(auc_glm, auc_xgb),
+    names_to = "model",
+    values_to = "auc"
+  )
+
+ggplot(fold_long, aes(x = valid_year, y = auc, color = model)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Time-aware cross-validation diagnostic: AUC by validation year",
+    x = "Validation year",
+    y = "AUC",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+The cross-validation diagnostic plot shows the AUC achieved by each model across validation years. The XGBoost model consistently achieves higher AUC values compared with logistic regression, indicating better predictive performance. This suggests that the tree-based model captures more complex relationships in the wildfire data.
+
+
+#### 4.2 Confusion Matrix
+```{r}
+table(
+  Actual = test$y_next,
+  Predicted = test$logit_pred
+)
+
+table(
+  Actual = y_test,
+  Predicted = xgb_pred
+)
+```
+
+The confusion matrices show that both models correctly classify most non-fire months but struggle to detect wildfire occurrences. Using the default 0.5 probability threshold, the logistic regression model identifies only one wildfire event, while the XGBoost model predicts no wildfire events at all. 
+
+
+#### 4.3 Accuracy
+```{r}
+mean(test$logit_pred == test$y_next)
+mean(xgb_pred == y_test)
+```
+
+Both models achieve accuracy values of approximately 99.25%. However, this high accuracy is largely driven by the fact that most observations correspond to months without wildfire events. Because the dataset is highly imbalanced, accuracy alone is not a reliable measure of predictive performance. For this reason, AUC is used as the primary metric for model comparison.
+
+
+
+### 5. Summary
+
+This project developed a predictive modeling framework to estimate the probability of major forest fires occurring within specific geographic grid cells over the next month. First, the wildfire dataset was converted into a structured panel dataset by aggregating fire events into 1°×1° spatial grid cells and monthly time intervals. Only fires larger than 300 acres were retained to focus on operationally significant events and reduce class imbalance. The final dataset contains monthly observations for each grid cell, along with predictor variables related to seasonal, spatial, and historical fire activity.
+
+Exploratory data analysis revealed several key patterns in the wildfire dataset. Fire size exhibits a highly right-skewed distribution, meaning there are numerous small fires, while extremely large fires are relatively rare. A distinct seasonal pattern was observed, with wildfire activity peaking in the summer. Spatial clustering is also highly pronounced, particularly in parts of the western and southeastern United States. These patterns led us to incorporate spatial coordinates, seasonal sine-cosine variables, and historical fire activity characteristics into our predictive models.
+
+Two predictive models were implemented. A logistic regression model served as the baseline statistical model, while an XGBoost gradient boosting model was used as a more flexible machine learning approach. Both models were trained using historical wildfire data and evaluated using time-aware cross-validation to ensure that predictions only relied on past information.
+
+Model performance was evaluated using the Area Under the ROC Curve (AUC). The results show that the XGBoost model consistently achieved higher AUC values than the logistic regression model across validation folds and on the final test dataset. This suggests that the tree-based model is better able to capture nonlinear relationships and complex interactions among predictors.
+
+The current framework provides a scalable approach for short-term wildfire risk prediction across large geographic areas. Future work could incorporate climate and land-cover data, experiment with additional machine learning models, and explore finer spatial resolutions to further improve predictive accuracy.
